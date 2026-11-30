@@ -29,6 +29,10 @@ depends_on = None
 
 def upgrade():
     bind = op.get_bind()
+    if not sa.inspect(bind).has_table('pidea_audit'):
+        print("Table 'pidea_audit' does not exist in this database (e.g. stored in a separate "
+              "audit database via PI_AUDIT_SQL_URI). Skipping 'serial' column resize.")
+        return
     # MySQL and MariaDB can not widen the column in place, they copy the whole table. That
     # takes minutes for a large audit log without reporting any progress, so the number of
     # entries is announced beforehand to tell a long-running migration from a hanging one.
@@ -62,6 +66,11 @@ def upgrade():
 
 
 def downgrade():
+    bind = op.get_bind()
+    if not sa.inspect(bind).has_table('pidea_audit'):
+        print("Table 'pidea_audit' does not exist in this database (e.g. stored in a separate "
+              "audit database via PI_AUDIT_SQL_URI). Skipping 'serial' column resize.")
+        return
     # Narrowing the column fails for every entry that names more tokens than the old column
     # can hold, so the stored values are shortened first. The information that is cut off is
     # lost, which is why this is a downgrade only.

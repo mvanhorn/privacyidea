@@ -599,7 +599,7 @@ db_upgrade_command = click.Command("upgrade", callback=_upgrade_if_stamped, para
 
 def create_app(config_name="development",
                config_file=DefaultConfigValues.CFG_PATH,
-               silent=False, initialize_hsm=False) -> Flask:
+               silent=False, initialize_hsm=False, setup_node: bool = True) -> Flask:
     """
     First the configuration from the config.py is loaded depending on the
     config type like "production" or "development" or "testing".
@@ -617,6 +617,8 @@ def create_app(config_name="development",
     :type silent: bool
     :param initialize_hsm: Whether the HSM should be initialized on app startup
     :type initialize_hsm: bool
+    :param setup_node: Whether the node entry should be written to the database on app startup
+    :type setup_node: bool
     :return: The flask application
     :rtype: App object
     """
@@ -715,7 +717,8 @@ def create_app(config_name="development",
         with app.app_context():
             init_hsm()
 
-    _setup_node_configuration(app)
+    if setup_node:
+        _setup_node_configuration(app)
 
     # Eagerly establish the Redis connection so a healthy connect logs Redis cache connected (...)" during startup.
     # A failed connect is not fatal. get_redis() arms the unified retry cooldown (PI_REDIS_RETRY_COOLDOWN seconds)

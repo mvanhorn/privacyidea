@@ -20,7 +20,7 @@
 # License along with this program. If not, see <http://www.gnu.org/licenses/>.
 """Utility functions for CLI tools"""
 import click
-from flask.cli import AppGroup, FlaskGroup
+from flask.cli import AppGroup, FlaskGroup, ScriptInfo
 import importlib
 import platform
 
@@ -29,9 +29,14 @@ from privacyidea.lib.utils import get_version_number
 
 
 # Don't show logging information
-def create_silent_app():
+def create_silent_app(script_info: ScriptInfo | None = None):
     """App factory with silent flag set"""
-    app = create_app(config_name="production", silent=True)
+    if script_info is None:
+        ctx = click.get_current_context(silent=True)
+        if ctx is not None:
+            script_info = ctx.find_object(ScriptInfo)
+    setup_node = script_info.data.get("setup_node", True) if script_info is not None else True
+    app = create_app(config_name="production", silent=True, setup_node=setup_node)
     return app
 
 

@@ -52,7 +52,7 @@
 """CLI Tool for configuring and managing privacyIDEA"""
 import click
 import copy
-from flask.cli import FlaskGroup, run_command
+from flask.cli import FlaskGroup, ScriptInfo, run_command
 from privacyidea.cli import create_silent_app, get_version
 from .admin import admin_cli
 from .audit import audit_cli, rotate_audit as audit_rotate_audit
@@ -72,7 +72,18 @@ CONTEXT_SETTINGS = dict(
 )
 
 
-@click.group(cls=FlaskGroup, create_app=create_silent_app, context_settings=CONTEXT_SETTINGS,
+class PiManageFlaskGroup(FlaskGroup):
+    """
+    FlaskGroup for ``pi-manage`` that skips writing the node entry to the database for ``db`` commands.
+    """
+
+    def get_command(self, ctx: click.Context, name: str) -> click.Command | None:
+        if name == "db":
+            ctx.ensure_object(ScriptInfo).data["setup_node"] = False
+        return super().get_command(ctx, name)
+
+
+@click.group(cls=PiManageFlaskGroup, create_app=create_silent_app, context_settings=CONTEXT_SETTINGS,
              add_version_option=False,
              epilog='Check out our docs at https://privacyidea.readthedocs.io/ for more details')
 @click.option(

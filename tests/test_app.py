@@ -14,7 +14,7 @@ import inspect
 import logging
 from unittest import mock
 import sqlalchemy as sa
-from click.testing import Result
+from click.testing import CliRunner, Result
 from sqlalchemy.dialects import mysql, oracle, postgresql, sqlite
 from testfixtures import Comparison, compare, OutputCapture
 from collections.abc import Iterator
@@ -22,6 +22,8 @@ from contextlib import contextmanager
 
 from privacyidea.app import (ENV_KEY, PrivacyIDEARequest, create_app, create_docker_app,
                              _setup_database_engine_options, _warn_if_remote_user_header_has_no_proxies)
+from privacyidea.cli import create_silent_app
+from privacyidea.cli.pimanage import cli as pi_manage
 from privacyidea.config import config, ConfigKey, DefaultConfigValues, TestingConfig
 from privacyidea.lib.log import DEFAULT_LOGGING_CONFIG, DOCKER_LOGGING_CONFIG
 from privacyidea.models import db
@@ -484,6 +486,156 @@ class DbUpgradeCommandTestCase(unittest.TestCase):
         self.assertEqual(0, result.exit_code, result.output)
         self.flask_migrate_upgrade.assert_called_once_with(directory=None, sql=True, tag=None, x_arg=(),
                                                            revision="base:head")
+
+
+class DbOfflineModeTestCase(unittest.TestCase):
+    """
+    Alembic offline SQL generation (--sql) is rejected immediately because 3.14 migrations inspect and transform
+    live database data.
+    """
+
+    def setUp(self) -> None:
+        self.root_logger = logging.getLogger()
+        self.orig_handlers = self.root_logger.handlers[:]
+        self.orig_level = self.root_logger.level
+        self.alembic_logger = logging.getLogger("alembic")
+        self.alembic_state = (self.alembic_logger.handlers[:], self.alembic_logger.level,
+                              self.alembic_logger.propagate)
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.database = os.path.join(directory.name, "pi.sqlite")
+        config_class = type("Config", (TestingConfig,), {"SQLALCHEMY_DATABASE_URI": f"sqlite:///{self.database}"})
+        with mock.patch.dict("privacyidea.config.config", {"testing": config_class}), isolated_config_file():
+            self.app = create_app(config_name="testing", silent=True, setup_node=False)
+        self.addCleanup(self.dispose_engine)
+
+    def tearDown(self) -> None:
+        self.root_logger.handlers = self.orig_handlers
+        self.root_logger.level = self.orig_level
+        self.alembic_logger.handlers, self.alembic_logger.level, self.alembic_logger.propagate = self.alembic_state
+
+    def dispose_engine(self) -> None:
+        with self.app.app_context():
+            db.engine.dispose()
+
+    def invoke(self, *arguments: str) -> Result:
+        with self.app.app_context():
+            return self.app.test_cli_runner().invoke(args=["db", *arguments])
+
+    def test_01_upgrade_sql_is_rejected(self) -> None:
+        result = self.invoke("upgrade", "--sql", "base:head")
+        self.assertEqual(1, result.exit_code, result.output)
+        self.assertIn("privacyIDEA does not support offline SQL generation", result.output)
+
+    def test_02_downgrade_sql_is_rejected(self) -> None:
+        result = self.invoke("downgrade", "--sql", "head:base")
+        self.assertEqual(1, result.exit_code, result.output)
+        self.assertIn("privacyIDEA does not support offline SQL generation", result.output)
+
+
+class PiManageDbNodeSetupTestCase(unittest.TestCase):
+    """
+    ``pi-manage db`` commands skip ``_setup_node_configuration`` so ``db heads`` works without database access
+    and ``db current`` / ``db upgrade`` do not write to ``nodename`` before migrations run, while other commands
+    and ``create_silent_app()`` keep writing the node entry.
+    """
+
+    def setUp(self) -> None:
+        self.root_logger = logging.getLogger()
+        self.orig_handlers = self.root_logger.handlers[:]
+        self.orig_level = self.root_logger.level
+        self.pi_logger = logging.getLogger("privacyidea")
+        self.pi_state = (self.pi_logger.handlers[:], self.pi_logger.level, self.pi_logger.propagate)
+        self.alembic_logger = logging.getLogger("alembic")
+        self.alembic_state = (self.alembic_logger.handlers[:], self.alembic_logger.level,
+                              self.alembic_logger.propagate)
+        self.logging_configs = (copy.deepcopy(DEFAULT_LOGGING_CONFIG), copy.deepcopy(DOCKER_LOGGING_CONFIG))
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.tmpdir = directory.name
+
+    def tearDown(self) -> None:
+        for handler in self.pi_logger.handlers:
+            if handler not in self.pi_state[0]:
+                handler.close()
+        self.root_logger.handlers = self.orig_handlers
+        self.root_logger.level = self.orig_level
+        self.pi_logger.handlers, self.pi_logger.level, self.pi_logger.propagate = self.pi_state
+        self.alembic_logger.handlers, self.alembic_logger.level, self.alembic_logger.propagate = self.alembic_state
+        for logging_config, saved in zip((DEFAULT_LOGGING_CONFIG, DOCKER_LOGGING_CONFIG), self.logging_configs):
+            logging_config.clear()
+            logging_config.update(saved)
+
+    def _write_config(self, database_uri: str) -> str:
+        config_path = os.path.join(self.tmpdir, "pi.cfg")
+        log_path = os.path.join(self.tmpdir, "privacyidea.log")
+        with open(config_path, "w") as cfg:
+            cfg.write(f"SQLALCHEMY_DATABASE_URI = {database_uri!r}\n")
+            cfg.write(f"PI_LOGFILE = {log_path!r}\n")
+            cfg.write("PI_NODE_UUID = '8e4272a9-9037-40df-8aa3-976e4a04b5a9'\n")
+            cfg.write("PI_REDIS_URL = None\n")
+        return config_path
+
+    def _nodename_count(self, database_uri: str) -> int:
+        engine = sa.create_engine(database_uri)
+        try:
+            with engine.connect() as conn:
+                return conn.execute(sa.text("SELECT COUNT(*) FROM nodename")).scalar()
+        finally:
+            engine.dispose()
+
+    def test_01_db_heads_succeeds_without_reachable_database(self) -> None:
+        missing_db = os.path.join(self.tmpdir, "missing_dir", "pi.sqlite")
+        config_path = self._write_config(f"sqlite:///{missing_db}")
+        with mock.patch.dict(os.environ, {ENV_KEY: config_path}):
+            result = CliRunner().invoke(pi_manage, ["db", "heads"])
+        self.assertEqual(0, result.exit_code, result.output)
+        self.assertIn("(head)", result.output)
+
+    def test_02_db_current_leaves_nodename_untouched(self) -> None:
+        db_uri = f"sqlite:///{os.path.join(self.tmpdir, 'pi.sqlite')}"
+        engine = sa.create_engine(db_uri)
+        try:
+            db.metadata.create_all(engine)
+            with engine.begin() as conn:
+                conn.execute(sa.text("CREATE TABLE alembic_version (version_num VARCHAR(32) NOT NULL)"))
+                conn.execute(sa.text("INSERT INTO alembic_version (version_num) VALUES ('d3a4b5c6e7f8')"))
+        finally:
+            engine.dispose()
+
+        config_path = self._write_config(db_uri)
+        with mock.patch.dict(os.environ, {ENV_KEY: config_path}):
+            result = CliRunner().invoke(pi_manage, ["db", "current"])
+        self.assertEqual(0, result.exit_code, result.output)
+        self.assertIn("d3a4b5c6e7f8", result.output)
+        self.assertEqual(0, self._nodename_count(db_uri))
+
+    def test_03_non_db_command_and_create_silent_app_write_nodename(self) -> None:
+        db_uri = f"sqlite:///{os.path.join(self.tmpdir, 'pi.sqlite')}"
+        engine = sa.create_engine(db_uri)
+        try:
+            db.metadata.create_all(engine)
+        finally:
+            engine.dispose()
+
+        config_path = self._write_config(db_uri)
+        with mock.patch.dict(os.environ, {ENV_KEY: config_path}):
+            result = CliRunner().invoke(pi_manage, ["admin", "list"])
+        self.assertEqual(0, result.exit_code, result.output)
+        self.assertEqual(1, self._nodename_count(db_uri))
+
+        engine = sa.create_engine(db_uri)
+        try:
+            with engine.begin() as conn:
+                conn.execute(sa.text("DELETE FROM nodename"))
+        finally:
+            engine.dispose()
+
+        with mock.patch.dict(os.environ, {ENV_KEY: config_path}):
+            app = create_silent_app()
+            with app.app_context():
+                db.engine.dispose()
+        self.assertEqual(1, self._nodename_count(db_uri))
 
 
 class UrlencodedBodySizeTestCase(MyApiTestCase):

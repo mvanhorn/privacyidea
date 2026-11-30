@@ -27,6 +27,12 @@ def _run_upgrade(connection) -> None:
         MIGRATION.upgrade()
 
 
+def _run_downgrade(connection) -> None:
+    context = MigrationContext.configure(connection)
+    with Operations.context(context):
+        MIGRATION.downgrade()
+
+
 def test_upgrade_reraises_when_the_alter_fails_rather_than_swallowing_it():
     engine = sa.create_engine("sqlite:///:memory:")
     try:
@@ -63,5 +69,29 @@ def test_upgrade_succeeds_normally_when_the_alter_does_not_fail():
 
             columns = {col["name"]: col for col in sa.inspect(connection).get_columns("pidea_audit")}
             assert columns["serial"]["type"].length == 200, columns["serial"]["type"]
+    finally:
+        engine.dispose()
+
+
+def test_upgrade_skips_when_pidea_audit_table_is_absent(capsys):
+    engine = sa.create_engine("sqlite:///:memory:")
+    try:
+        with engine.connect() as connection:
+            _run_upgrade(connection)
+            output = capsys.readouterr().out
+            assert "pidea_audit" in output
+            assert "PI_AUDIT_SQL_URI" in output
+    finally:
+        engine.dispose()
+
+
+def test_downgrade_skips_when_pidea_audit_table_is_absent(capsys):
+    engine = sa.create_engine("sqlite:///:memory:")
+    try:
+        with engine.connect() as connection:
+            _run_downgrade(connection)
+            output = capsys.readouterr().out
+            assert "pidea_audit" in output
+            assert "PI_AUDIT_SQL_URI" in output
     finally:
         engine.dispose()

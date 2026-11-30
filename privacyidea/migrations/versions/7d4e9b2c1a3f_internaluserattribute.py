@@ -12,6 +12,7 @@ Revises: b1a2c3d4e5f6
 Create Date: 2026-04-28 00:00:00.000000
 
 """
+import logging
 from collections import defaultdict
 from datetime import datetime, UTC
 
@@ -20,6 +21,8 @@ from alembic import op
 
 from privacyidea.models.db import (create_sequence_if_supported, drop_sequence_if_supported,
                                    restart_sequence_past_max, sequence_id_column)
+
+log = logging.getLogger("alembic.runtime.migration")
 
 # revision identifiers, used by Alembic.
 revision = '7d4e9b2c1a3f'
@@ -149,8 +152,14 @@ def _run_data_migration(conn) -> None:
         sa.select(old.c.user_id, old.c.resolver, old.c.realm_id, old.c.Value)
         .where(old.c.Key == FIDO2_USER_ID_KEY)
     ).fetchall()
+    if fido_rows:
+        print(f"Migrating {len(fido_rows)} '{FIDO2_USER_ID_KEY}' rows to 'internaluserattribute'.")
     for row in fido_rows:
         if _target_exists(row.user_id, row.resolver, row.realm_id, FIDO2_USER_ID_KEY):
+            log.warning(
+                f"Skipping duplicate '{FIDO2_USER_ID_KEY}' entry for user '{row.user_id}' "
+                f"(resolver='{row.resolver}', realm_id={row.realm_id}): target row already exists."
+            )
             continue
         conn.execute(
             new.insert().values(
@@ -179,6 +188,8 @@ def _run_data_migration(conn) -> None:
         if not user_agent:
             continue
         grouped[(row.user_id, row.resolver, row.realm_id)][user_agent] = row.Value
+    if grouped:
+        print(f"Migrating {len(grouped)} '{LAST_USED_TOKEN_KEY}' rows to 'internaluserattribute'.")
     for (user_id, resolver, realm_id), value_dict in grouped.items():
         if _target_exists(user_id, resolver, realm_id, LAST_USED_TOKEN_KEY):
             continue
